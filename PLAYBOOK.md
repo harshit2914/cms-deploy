@@ -15,6 +15,7 @@ Browser (VividNexus staff)        ADPI (customer's office)
                ├─ /api/  → 127.0.0.1:8100  → cms-api  (container)
                └─ other  → 127.0.0.1:3100  → cms-web  (container)
                                                cms-db (Postgres container, no port outside Docker)
+                                               openbao (key store, no port outside Docker; Part H)
             /opt/vnx-cms: .env, keys/, postgres-init/, docker-compose.yml
         Images from ECR · backups to S3 · login by SSM (no SSH)
 ```
@@ -32,6 +33,8 @@ layout as the team's other servers: Nginx on the host, containers bound to 127.0
 | IAM role | `vnx-cms-ec2-role` | same |
 | S3 bucket | `vnx-cms-dev-backups` | `vnx-cms-prod-backups-<suffix>` |
 | ECR | `vnx-cms/cms-api`, `vnx-cms/cms-web` | same |
+| Version running | `v0.2.1` (17 Dec 2026: licenses list only ADPI's four systems, PLM, ERP, SCM, PIM; v0.2.0 on 16 Dec added RBAC and OpenBao) | latest release |
+| OpenBao unseal | 1 share, threshold 1 | 3 shares, threshold 2 (named holders) |
 | Address `<host>` | `cms-<ip-with-dashes>.sslip.io` | `cms.<client domain>` |
 | `<account-id>` | the AWS account number | the client's |
 
@@ -158,7 +161,7 @@ sudo sh -c 'chmod 400 /opt/vnx-cms/keys/*' && sudo ls -ln /opt/vnx-cms/keys
 - `license_signing_key.pem` signs every license; ADPI holds only its public half (shown on the CMS Licenses page).
   A new key needs a new public key in ADPI.
 - `feed_root_key` wraps every customer's feed key; losing it makes stored feeds unreadable.
-- Part 6.2 moves both into OpenBao (ADR-004, ADR-005).
+- Part H moves both into OpenBao (CMS ADR-008).
 
 **D4. Database users (`postgres-init/01-roles.sh`, same as `CMS-be/docker/postgres/init/01-roles.sh`)**
 
@@ -317,6 +320,228 @@ sudo grep CMS_ADMIN_PASSWORD /opt/vnx-cms/.env   # for yourself only; never past
 Open `https://<host>/login`, sign in as `CMS_ADMIN_EMAIL`, set a new password and the authenticator (2FA). The
 Licenses page shows the public key ADPI needs.
 
+## Part H. Keys into OpenBao (Part 6.2, CMS ADR-008)
+
+Moves the license signing key and the feed root key out of `keys/` into OpenBao, a key store on this server. After
+this, the keys never leave OpenBao: the API only asks it to sign, wrap or unwrap. Same steps as `CMS-be/docs/OPENBAO.md`
+(try them on the laptop first), with 3 shares and any 2 unseal (threat model T-54).
+
+Run one command at a time from `/opt/vnx-cms`. Nothing here is ever pasted into chat, tickets or email.
+
+**Dev server: done on 16 Dec 2026** (CMS v0.2.0, fresh database, 1 unseal share). It took the fresh-server path below.
+
+**Fresh server (no customers or licenses yet): shorter path**
+
+| Step | Change from the steps below |
+|---|---|
+| H2 | Write the whole compose file with `openbao`, `KEY_BACKEND: openbao` fixed, and no `LICENSE_SIGNING_KEY_FILE` or `FEED_ROOT_KEY_FILE` lines |
+| H6 | Also create the signing key inside OpenBao: `bao write -f transit/keys/license-signing type=ed25519`. It is born non-exportable and never touches the disk |
+| H8 | Skip: nothing to import or re-wrap |
+| H11 | Delete the key files at once. Nothing depends on them |
+| After | The fingerprint is new. Put the new public key into the ADPI build (`ADPI-be/app/modules/license/vividnexus_public_key.pem`) |
+
+Lessons from the dev run:
+- `operator init` and `bao login` print secrets. Never copy that output anywhere.
+- Never `cat .env`. If a secret is shown, make a new one before the database starts (`sed` with `openssl rand`).
+- The server's ECR login lasts 12 hours. A `403 Forbidden` on `docker compose up` means: run the Part E login again.
+- Run `bao auth enable approle` before writing `auth/approle/role/cms-api`, or the write fails with 404.
+
+**Before you start**
+
+| Check | Why |
+|---|---|
+| The running `CMS_VERSION` includes OpenBao support (CMS-be with `app/tools/move_keys_to_openbao.py`); if not, Part C and Update first | Older images cannot talk to OpenBao |
+| The 3 share holders are named and online, each with a password manager | `operator init` shows the shares once only |
+| A database backup exists (Not done yet, below) | Step H8 rewrites every customer's feed key |
+
+**H1. OpenBao files.** Same as `CMS-be/docker/openbao/`.
+
+```bash
+sudo mkdir -p /opt/vnx-cms/openbao
+sudo tee /opt/vnx-cms/openbao/config.hcl >/dev/null <<'EOF'
+ui            = false
+disable_mlock = true
+api_addr      = "http://openbao:8200"
+cluster_addr  = "http://openbao:8201"
+
+storage "raft" {
+  path    = "/openbao/file"
+  node_id = "vnx-cms-openbao-1"
+}
+
+audit "file" "file" {
+  options {
+    file_path = "/openbao/logs/audit.log"
+  }
+}
+
+listener "tcp" {
+  address     = "0.0.0.0:8200"
+  tls_disable = true
+}
+EOF
+sudo tee /opt/vnx-cms/openbao/cms-api-policy.hcl >/dev/null <<'EOF'
+path "transit/sign/license-signing" { capabilities = ["update"] }
+path "transit/keys/license-signing" { capabilities = ["read"] }
+path "transit/encrypt/feed-root"    { capabilities = ["update"] }
+path "transit/decrypt/feed-root"    { capabilities = ["update"] }
+EOF
+```
+
+Why plain HTTP: OpenBao has no published port, so only containers on this server's Docker network reach it.
+
+**H2. Add OpenBao to `docker-compose.yml`.** Open it with `sudo nano /opt/vnx-cms/docker-compose.yml`.
+
+Add this service above `volumes:`:
+
+```yaml
+  openbao:
+    image: openbao/openbao:2.7.2
+    container_name: vnx-cms-openbao
+    command: ["server"]
+    environment:
+      BAO_ADDR: http://127.0.0.1:8200
+    volumes:
+      - ./openbao/config.hcl:/openbao/config/config.hcl:ro
+      - ./openbao/cms-api-policy.hcl:/openbao/policies/cms-api.hcl:ro
+      - openbao-data:/openbao/file
+      - openbao-logs:/openbao/logs
+    restart: unless-stopped
+```
+
+Add these lines under `api:` > `environment:`. They stay unused until H10, because `CMS_KEY_BACKEND` defaults to `file`:
+
+```yaml
+      KEY_BACKEND: ${CMS_KEY_BACKEND:-file}
+      OPENBAO_ADDR: http://openbao:8200
+      OPENBAO_ROLE_ID: ${CMS_OPENBAO_ROLE_ID:-}
+      OPENBAO_SECRET_ID_FILE: /run/keys/openbao_secret_id
+```
+
+Add these two lines under the last `volumes:`, next to `cms-pgdata:`:
+
+```yaml
+  openbao-data:
+  openbao-logs:
+```
+
+Then check the file:
+
+```bash
+sudo docker compose config --quiet && echo "compose OK"
+```
+
+**H3. Start OpenBao**
+
+```bash
+sudo docker compose up -d openbao
+sudo docker exec vnx-cms-openbao bao status       # Initialized false, Sealed true (exit code 2 = sealed)
+```
+
+**H4. Initialise: 3 shares, any 2 unseal (once)**
+
+```bash
+sudo docker exec vnx-cms-openbao bao operator init -key-shares=3 -key-threshold=2
+```
+
+It prints `Unseal Key 1` to `3` and the `Initial Root Token` once and never again.
+- Each holder saves their own key in their password manager. Never save the keys on the server or in the repo.
+- The root token is used in H6 to H9, then revoked.
+
+**H5. Unseal.** Two holders run this, one after the other, each pasting their own key. The key is not shown.
+
+```bash
+sudo docker exec -it vnx-cms-openbao bao operator unseal
+```
+
+After the second key: `Sealed false`.
+
+**H6. Configure (once).** Sign in with the root token, pasted when asked:
+
+```bash
+sudo docker exec -it vnx-cms-openbao bao login
+```
+
+Then run these one at a time:
+
+```bash
+sudo docker exec vnx-cms-openbao bao audit list                     # file/ : every request is logged
+sudo docker exec vnx-cms-openbao bao secrets enable transit
+sudo docker exec vnx-cms-openbao bao write -f transit/keys/feed-root type=aes256-gcm96 derived=true
+sudo docker exec vnx-cms-openbao bao policy write cms-api /openbao/policies/cms-api.hcl
+sudo docker exec vnx-cms-openbao bao auth enable approle
+sudo docker exec vnx-cms-openbao bao write auth/approle/role/cms-api token_policies=cms-api token_ttl=1h token_max_ttl=4h secret_id_ttl=0
+```
+
+**H7. The API's credentials, written straight to their places (never shown)**
+
+The `role_id` goes into `.env`:
+
+```bash
+echo "CMS_OPENBAO_ROLE_ID=$(sudo docker exec vnx-cms-openbao bao read -field=role_id auth/approle/role/cms-api/role-id)" | sudo tee -a /opt/vnx-cms/.env >/dev/null
+```
+
+The `secret_id` goes into `keys/`, readable by the API (uid 10001) only:
+
+```bash
+sudo docker exec vnx-cms-openbao bao write -f -field=secret_id auth/approle/role/cms-api/secret-id | sudo tee /opt/vnx-cms/keys/openbao_secret_id >/dev/null
+sudo chown 10001:10001 /opt/vnx-cms/keys/openbao_secret_id && sudo chmod 400 /opt/vnx-cms/keys/openbao_secret_id
+sudo docker compose up -d api                      # picks up the new .env value; still KEY_BACKEND=file
+```
+
+**H8. Move the keys in.** The import asks for the root token:
+
+```bash
+sudo docker compose run --rm api python -m app.tools.move_keys_to_openbao import-signing-key --key-file /run/keys/license_signing_key.pem
+```
+
+The fingerprint it prints must equal the one on the CMS Licenses page.
+
+Re-wrap the feed keys, first as a dry run (nothing changes):
+
+```bash
+sudo docker compose run --rm api python -m app.tools.move_keys_to_openbao rewrap --root-key-file /run/keys/feed_root_key
+```
+
+Then for real:
+
+```bash
+sudo docker compose run --rm api python -m app.tools.move_keys_to_openbao rewrap --root-key-file /run/keys/feed_root_key --apply
+```
+
+It is all or nothing: on any error no row changes. A second run reports `moved 0`.
+
+**H9. Revoke the root token**
+
+```bash
+sudo docker exec vnx-cms-openbao bao token revoke -self
+```
+
+If a root token is ever needed again, `bao operator generate-root` makes one with 2 shares.
+
+**H10. Switch the API to OpenBao**
+
+```bash
+echo "CMS_KEY_BACKEND=openbao" | sudo tee -a /opt/vnx-cms/.env >/dev/null
+sudo docker compose up -d api
+sudo docker compose logs api --tail 15             # "Application startup complete", no error
+```
+
+Check in the CMS:
+- the Licenses page shows the same fingerprint
+- a test license issues
+- a stored feed opens with a reason
+
+**H11. Remove the key files.** Only after a backup of the `openbao-data` volume exists and both checks in H10 passed.
+Until then, keep the files: setting `CMS_KEY_BACKEND=file` brings the API back to them.
+
+```bash
+sudo rm /opt/vnx-cms/keys/license_signing_key.pem /opt/vnx-cms/keys/feed_root_key
+```
+
+**After every server or Docker restart** OpenBao is sealed. Two holders run H5. Until then, issuing licenses, check-ins
+and opening feeds answer 503; sign-in and the rest of the CMS work.
+
 ## Operations (from `/opt/vnx-cms`)
 
 | Task | Command |
@@ -331,6 +556,7 @@ Licenses page shows the public key ADPI needs.
 | Database shell | `sudo docker exec -it vnx-cms-db psql -U cms_owner -d cms` |
 | Certificate | `sudo certbot certificates` (renews on its own) |
 | Disk and memory | `df -h /` and `free -h` |
+| OpenBao state | `sudo docker exec vnx-cms-openbao bao status` (`Sealed true` after every restart: Part H5) |
 
 ## Security rules
 
@@ -348,7 +574,8 @@ Licenses page shows the public key ADPI needs.
 | One restore test | Proves the backup works |
 | Daily EBS snapshot (EC2 > Lifecycle Manager) | Whole server back in minutes |
 | ADPI test: public key into ADPI, `CMS_URL=https://<host>/api/v1`, license, check-in, suspend | End-to-end over the internet |
-| Part 6.2: keys into OpenBao | ADR-004, ADR-005 |
+| Rotate the dev unseal key (`bao operator rotate-keys`): it was shown during setup | A shown secret counts as leaked |
+| Back up the `openbao-data` volume with the database backup | Losing it and the shares loses both keys |
 
 ## Client production: what changes
 
